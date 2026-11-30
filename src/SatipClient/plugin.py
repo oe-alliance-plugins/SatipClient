@@ -49,279 +49,479 @@ def getVtunerList():
 
 VTUNER_IDX_LIST = getVtunerList()
 
+# Discovery v3.2: all cache mutations run on the reactor/UI thread.
+import ipaddress
+import re
+import socket
+import time
+from urllib.parse import urlsplit
+from twisted.internet import threads
+
 SSDP_ADDR = '239.255.255.250'
 SSDP_PORT = 1900
-MAN = "ssdp:discover"
+MAN = 'ssdp:discover'
 MX = 2
-ST = "urn:ses-com:device:SatIPServer:1"
-MS = 'M-SEARCH * HTTP/1.1\r\nHOST: %s:%d\r\nMAN: "%s"\r\nMX: %d\r\nST: %s\r\n\r\n' % (SSDP_ADDR, SSDP_PORT, MAN, MX, ST)
+ST = 'urn:ses-com:device:SatIPServer:1'
+MS = ('M-SEARCH * HTTP/1.1\r\nHOST: %s:%d\r\nMAN: "%s"\r\nMX: %d\r\nST: %s\r\n\r\n' %
+      (SSDP_ADDR, SSDP_PORT, MAN, MX, ST)).encode('ascii')
+SATIPSERVERDATA = {}
+DEVICE_ATTR = ['friendlyName', 'manufacturer', 'manufacturerURL', 'modelDescription',
+               'modelName', 'modelNumber', 'modelURL', 'serialNumber', 'presentationURL']
+discoveryTimeoutMS = 5000
+_DEV = '{urn:schemas-upnp-org:device-1-0}'
+_CAP = '{urn:ses-com:satip}X_SATIPCAP'
+
+
+def _satip_type(value):
+    return bool(re.fullmatch(r'urn:ses-com:device:satipserver:[1-9](?a:\d)*', value.strip(), re.I))
+
+
+def _uuid(value):
+    value = value.strip()
+    return value[5:].lower() if value.lower().startswith('uuid:') else ''
+
+
+def _ipv4(value):
+    addr = ipaddress.IPv4Address(value)
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback or int(addr) == 0xffffffff:
+        raise ValueError('Invalid server address')
+    return str(addr)
+
+
+def _manual_ip_default(configured=''):
+    """Use configured server first; otherwise suggest a /24 LAN prefix only."""
+    if configured:
+        try:
+            return _ipv4(configured)
+        except ValueError:
+            pass
+    candidates = []
+    try:
+        for iface in iNetwork.getAdapterList():
+            try:
+                if iface == 'lo' or iNetwork.getAdapterAttribute(iface, 'up') is False:
+                    continue
+                raw = iNetwork.getAdapterAttribute(iface, 'ip')
+                address = _ipv4(raw if isinstance(raw, str) else '%d.%d.%d.%d' % tuple(raw))
+                raw_mask = iNetwork.getAdapterAttribute(iface, 'netmask')
+                mask = raw_mask if isinstance(raw_mask, str) else '%d.%d.%d.%d' % tuple(raw_mask)
+                network = ipaddress.IPv4Network((address, mask), strict=False)
+                if network.prefixlen == 24 and not ipaddress.IPv4Address(address).is_link_local:
+                    prefix = address.rsplit('.', 1)[0] + '.'
+                    if prefix not in candidates:
+                        candidates.append(prefix)
+            except (TypeError, ValueError, OSError):
+                continue
+    except Exception as err:
+        print('[SATIPClient] IP suggestion:', err)
+    # Do not guess if multiple different LANs are available.
+    return candidates[0] if len(candidates) == 1 else ''
+
+
+def _description(location, source):
+    """Worker thread: bounded HTTP request; never follow redirects or foreign SSDP URLs."""
+    url = urlsplit(location)
+    if url.scheme.lower() != 'http' or url.username or url.password or not url.hostname:
+        raise ValueError('Invalid description URL')
+    # SSDP descriptions must refer to the announcing server. DNS is not needed.
+    address = _ipv4(source)
+    if url.hostname != address:
+        raise ValueError('Description host differs from sender')
+    port = url.port or 80
+    request = url.path or '/'
+    if url.query:
+        request += '?' + url.query
+    conn = http_client.HTTPConnection(address, port, timeout=3)
+    try:
+        conn.request('GET', request)
+        res = conn.getresponse()
+        if res.status != 200:
+            raise ValueError('HTTP %s' % res.status)
+        body = res.read(262145)
+        if len(body) > 262144:
+            raise ValueError('Description too large')
+    finally:
+        conn.close()
+    root = xml.etree.cElementTree.fromstring(body)
+    device = root.find(_DEV + 'device')
+    if device is None:
+        raise ValueError('No UPnP device')
+    def field(name):
+        return device.findtext(_DEV + name)
+    kind = (field('deviceType') or '').strip()
+    if not _satip_type(kind):
+        raise ValueError('Not a SAT>IP server')
+    uid = _uuid(field('UDN') or '')
+    if not uid or any(c in uid for c in ',:\r\n'):
+        raise ValueError('Invalid UUID')
+    cap = device.findtext(_CAP)
+    # Keep the original legacy DVB-S fallback for absent capabilities, but reject malformed counts.
+    if cap is not None:
+        values = []
+        for item in cap.upper().split(','):
+            item = item.strip()
+            m = re.fullmatch(r'(DVBS2?|DVBC2?|DVBCB|DVBT2?)-((?a:\d){1,3})', item)
+            if m and int(m.group(2)) > 0:
+                values.append(item)
+        if not values:
+            raise ValueError('No supported tuner capacity')
+        cap = ','.join(values)
+    attrs = {name: field(name) for name in DEVICE_ATTR}
+    # The existing vtuner.conf format cannot encode comma, colon or line breaks.
+    attrs['modelName'] = re.sub(r'[,\r\n:]', ' ', attrs['modelName'] or attrs['friendlyName'] or address)
+    attrs['X_SATIPCAP'] = cap
+    spec = root.find(_DEV + 'specVersion')
+    return uid, {'ipaddress': address, 'device': attrs,
+                 'specVersion': {k: spec.findtext(_DEV + k) if spec is not None else None
+                                 for k in ('major', 'minor')}}
+
+
+def _manual_description(address):
+    for path in ('/rootDescr', '/desc.xml', '/description.xml'):
+        location = 'http://' + address + path
+        try:
+            uid, data = _description(location, address)
+            return uid, data, location
+        except Exception as err:
+            last_error = err
+    raise ValueError('No SAT>IP description found (%s)' % last_error)
 
 
 class SSDPServerDiscovery(DatagramProtocol):
-	def __init__(self, callback, iface=None):
-		self.callback = callback
-		self.port = None
+    def __init__(self, owner, passive=False):
+        self.owner = owner
+        self.passive = passive
 
-	def send_msearch(self, iface):
-		# an empty interface binds to all addresses
-		iface = iface or ""
-		try:
-			self.port = reactor.listenUDP(0, self, interface=iface)
-		except Exception as err:
-			print("[SATIPClient] Could not open the SSDP socket on '%s': %s" % (iface, err))
-			self.port = None
-			return
-
-		print("[SATIPClient] Sending M-SEARCH from '%s'" % (iface or "0.0.0.0"))
-		self.port.write(bytes(MS, 'utf-8'), (SSDP_ADDR, SSDP_PORT))
-
-	def stop_msearch(self):
-		if self.port is not None:
-			self.port.stopListening()
-			self.port = None
-
-	def datagramReceived(self, datagram, address):
-# print "Received: (from %r)" % (address,)
-# 		print "%s" % (datagram )
-		self.callback(datagram)
-
-	def stop(self):
-		pass
-
-
-SATIPSERVERDATA = {}
-
-DEVICE_ATTR = [
-'friendlyName',
-'manufacturer',
-'manufacturerURL',
-'modelDescription',
-'modelName',
-'modelNumber',
-'modelURL',
-'serialNumber',
-'presentationURL'
-]
-
-discoveryTimeoutMS = 5000
+    def datagramReceived(self, datagram, address):
+        self.owner.dataReceive(datagram, address, self.passive)
 
 
 class SATIPDiscovery:
-	def __init__(self):
-		self.discoveryStartTimer = eTimer()
-		self.discoveryStartTimer.callback.append(self.DiscoveryStart)
+    def __init__(self):
+        self.discoveryStartTimer = eTimer()
+        self.discoveryStartTimer.callback.append(self.DiscoveryStart)
+        self.discoveryStopTimer = eTimer()
+        self.discoveryStopTimer.callback.append(self.DiscoveryStop)
+        self.updateCallback = []
+        self.change_callback = []
+        self._running = False
+        self._generation = 0
+        self._passive = None
+        self._interfaces = ()
+        self._joined = set()
+        self._joining = set()
+        self._maintenance = None
+        self._retry = None
+        self._active = []
+        self._pending = {}
+        self._meta = {}
+        self._failed = {}
+        self._versions = {}
+        self.scanning = False
 
-		self.discoveryStopTimer = eTimer()
-		self.discoveryStopTimer.callback.append(self.DiscoveryStop)
+    def _addresses(self):
+        addresses = []
+        try:
+            for iface in iNetwork.getAdapterList():
+                try:
+                    if iface == 'lo' or iNetwork.getAdapterAttribute(iface, 'up') is False:
+                        continue
+                    addr = iNetwork.getAdapterAttribute(iface, 'ip')
+                    value = _ipv4('%d.%d.%d.%d' % tuple(addr))
+                    if value not in addresses:
+                        addresses.append(value)
+                except (TypeError, ValueError, OSError):
+                    continue
+        except Exception as err:
+            print('[SATIPClient] Network enumeration:', err)
+        return tuple(sorted(addresses))
 
-		self.ssdp = SSDPServerDiscovery(self.dataReceive)
-		self.updateCallback = []
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._generation += 1
+        self._maintain()
 
-	def formatAddr(self, address):
-		try:
-			address = "%d.%d.%d.%d" % tuple(address)
-		except Exception:
-			return None
+    def stop(self):
+        self._running = False
+        self._generation += 1
+        self.discoveryStartTimer.stop()
+        self.discoveryStopTimer.stop()
+        self.DiscoveryStop(False)
+        for call in (self._maintenance, self._retry):
+            if call is not None and call.active():
+                call.cancel()
+        self._maintenance = self._retry = None
+        self._close_passive()
+        self._interfaces = ()
+        self._pending.clear()
+        self._meta.clear()
+        self._failed.clear()
+        self._versions.clear()
+        SATIPSERVERDATA.clear()
 
-		return None if address == "0.0.0.0" else address
+    def _close_passive(self):
+        port, self._passive = self._passive, None
+        self._joined.clear()
+        self._joining.clear()
+        if port is not None:
+            try:
+                result = port.stopListening()
+                if result is not None:
+                    result.addErrback(lambda failure: None)
+            except Exception as err:
+                print('[SATIPClient] SSDP close:', err)
 
-	def getEthernetAddr(self):
-		# None (no eth0 or no address yet) lets the search go out on all interfaces
-		try:
-			address = self.formatAddr(iNetwork.getAdapterAttribute("eth0", "ip"))
-		except Exception as err:
-			print("[SATIPClient] Could not read the eth0 address: %s" % err)
-			address = None
+    def _join_ok(self, result, port, address):
+        if port is self._passive:
+            self._joining.discard(address)
+            self._joined.add(address)
+        return result
 
-		if address is None:
-			print("[SATIPClient] No eth0 address, searching on all interfaces")
-		return address
+    def _join_failed(self, failure, port, address):
+        if port is self._passive:
+            self._joining.discard(address)
+        print('[SATIPClient] SSDP multicast join:', address, failure.getErrorMessage())
+        return None
 
-	def DiscoveryTimerStart(self):
-		self.discoveryStartTimer.start(10, True)
+    def _maintain(self):
+        if not self._running:
+            return
+        try:
+            addresses = self._addresses()
+            if addresses != self._interfaces:
+                self._close_passive()
+                self._interfaces = addresses
+            if addresses and self._passive is None:
+                try:
+                    port = reactor.listenMulticast(SSDP_PORT, SSDPServerDiscovery(self, True),
+                                                   interface='', listenMultiple=True)
+                    self._passive = port
+                    print('[SATIPClient] Discovery v3.2 listening on UDP 1900:', addresses)
+                except Exception as err:
+                    print('[SATIPClient] SSDP listener unavailable:', err)
+                    self._close_passive()
+            if self._passive is not None:
+                for addr in addresses:
+                    if addr in self._joined or addr in self._joining:
+                        continue
+                    self._joining.add(addr)
+                    try:
+                        port = self._passive
+                        job = port.joinGroup(SSDP_ADDR, interface=addr)
+                        job.addCallbacks(self._join_ok, self._join_failed,
+                                         callbackArgs=(port, addr), errbackArgs=(port, addr))
+                    except Exception as err:
+                        self._joining.discard(addr)
+                        print('[SATIPClient] SSDP join:', addr, err)
+            self._prune()
+            now = time.monotonic()
+            self._failed = {k: v for k, v in self._failed.items() if v > now}
+        finally:
+            if self._running:
+                self._maintenance = reactor.callLater(15, self._maintain)
 
-	def DiscoveryStart(self, stop_timeout=discoveryTimeoutMS):
-		self.discoveryStopTimer.stop()
-		self.ssdp.stop_msearch()
+    def _prune(self):
+        # Do not invalidate an in-progress tuner setup; expire when it closes.
+        if self.change_callback:
+            return
+        now = time.monotonic()
+        # Iterate over a snapshot because expired entries are removed below.
+        for uid, meta in self._meta.copy().items():
+            if meta['expires'] <= now:
+                SATIPSERVERDATA.pop(uid, None)
+                self._meta.pop(uid, None)
+                # Snapshot the keys before removing obsolete versions.
+                for key in self._versions.copy():
+                    if key[0] == uid and not any(p[:2] == key for p in self._pending):
+                        self._versions.pop(key, None)
 
-# print "Discovery Start!"
-		self.ssdp.send_msearch(self.getEthernetAddr())
-		self.discoveryStopTimer.start(stop_timeout, True)
+    def DiscoveryTimerStart(self):
+        self.discoveryStartTimer.start(10, True)
 
-	def DiscoveryStop(self):
-# print "Discovery Stop!"
-		self.ssdp.stop_msearch()
+    def DiscoveryStart(self, stop_timeout=discoveryTimeoutMS):
+        self.start()
+        self.discoveryStopTimer.stop()
+        self.DiscoveryStop(False)
+        self.scanning = True
+        self._send_search()
+        self._retry = reactor.callLater(1, self._repeat_search)
+        self.discoveryStopTimer.start(stop_timeout, True)
 
-		for x in self.updateCallback:
-			x()
+    def _send_search(self):
+        for addr in self._addresses() or ('',):
+            try:
+                port = reactor.listenUDP(0, SSDPServerDiscovery(self), interface=addr)
+                self._active.append(port)
+                if addr:
+                    port.getHandle().setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                                                socket.inet_aton(addr))
+                port.write(MS, (SSDP_ADDR, SSDP_PORT))
+            except Exception as err:
+                print('[SATIPClient] SSDP search:', err)
 
-	def dataReceive(self, data):
-# print "dataReceive:\n", data
-# print "\n"
-		serverData = self.dataParse(data)
-		if 'LOCATION' in serverData:
-			self.xmlParse(serverData['LOCATION'])
+    def _repeat_search(self):
+        self._retry = None
+        if self.scanning:
+            for port in self._active:
+                try:
+                    port.write(MS, (SSDP_ADDR, SSDP_PORT))
+                except Exception as err:
+                    print('[SATIPClient] SSDP retry:', err)
 
-	def dataParse(self, data):
-		serverData = {}
-		data = data.decode("UTF-8")
-		for line in data.splitlines():
-			# print("[*] line : ", line)
-			if line.find(':') != -1:
-				(attr, value) = line.split(':', 1)
-				attr = attr.strip().upper()
-				if attr not in serverData:
-					serverData[attr] = value.strip()
+    def DiscoveryStop(self, notify=True):
+        self.scanning = False
+        if self._retry is not None and self._retry.active():
+            self._retry.cancel()
+        self._retry = None
+        self.discoveryStopTimer.stop()
+        for port in self._active:
+            try:
+                result = port.stopListening()
+                if result is not None:
+                    result.addErrback(lambda failure: None)
+            except Exception as err:
+                print('[SATIPClient] SSDP search close:', err)
+        self._active = []
+        if notify:
+            # Callbacks may unregister themselves while being invoked.
+            for cb in self.updateCallback.copy():
+                cb()
 
-# for (key, value) in serverData.items():
-# print "[%s] %s" % (key, value)
-# print "\n"
-		return serverData
+    def dataReceive(self, raw, address, passive=False):
+        if not self._running or (not passive and not self.scanning):
+            return
+        lines = raw.decode('utf-8', errors='replace').splitlines()
+        if not lines:
+            return
+        headers = {}
+        for line in lines[1:]:
+            if ':' in line:
+                key, value = line.split(':', 1)
+                headers.setdefault(key.strip().upper(), value.strip())
+        first = lines[0].strip().upper()
+        if passive and first != 'NOTIFY * HTTP/1.1':
+            return
+        if not passive and not re.match(r'^HTTP/1\.[01] 200(?: |$)', first):
+            return
+        if not _satip_type(headers.get('NT' if passive else 'ST', '')):
+            return  # Ignore unrelated UPnP devices before any HTTP request.
+        uid = _uuid(headers.get('USN', '').split('::', 1)[0])
+        if not uid:
+            return
+        source = address[0]
+        state = headers.get('NTS', '').lower() if passive else 'ssdp:alive'
+        if state == 'ssdp:byebye':
+            meta = self._meta.get(uid)
+            if meta and SATIPSERVERDATA[uid]['ipaddress'] == source:
+                meta['expires'] = 0
+            # Invalidate outstanding description fetches for this sender.
+            if any(k[:2] == (uid, source) for k in self._pending):
+                self._versions[(uid, source)] = self._versions.get((uid, source), 0) + 1
+            self._prune()
+            return
+        if state not in ('ssdp:alive', 'ssdp:update'):
+            return
+        location = headers.get('LOCATION', '')
+        if not location:
+            return
+        match = re.search(r'max-age\s*=\s*(\d+)', headers.get('CACHE-CONTROL', ''), re.I)
+        ttl = min(86400, max(1, int(match.group(1)))) if match else 1800
+        expires = time.monotonic() + ttl
+        meta = self._meta.get(uid)
+        if meta and meta['location'] == location and SATIPSERVERDATA[uid]['ipaddress'] == source and meta['expires'] > time.monotonic():
+            meta['expires'] = expires
+            return
+        key = (uid, source, location)
+        if key in self._pending or self._failed.get(key, 0) > time.monotonic() or len(self._pending) >= 8:
+            return
+        version_key = (uid, source)
+        version = self._versions.get(version_key, 0)
+        generation = self._generation
+        job = threads.deferToThread(_description, location, source)
+        self._pending[key] = job
+        def success(result):
+            if self._pending.get(key) is job:
+                self._pending.pop(key, None)
+            if not self._running or generation != self._generation or version != self._versions.get(version_key, 0):
+                return
+            actual, data = result
+            if actual.lower() != uid.lower() or expires <= time.monotonic():
+                return
+            self._remember(actual, data, location, expires)
+        def failure(err):
+            if self._pending.get(key) is job:
+                self._pending.pop(key, None)
+            if self._running and generation == self._generation:
+                self._failed[key] = time.monotonic() + 15
+                print('[SATIPClient] Description rejected:', source, err.getErrorMessage())
+        job.addCallbacks(success, failure)
 
-	def xmlParse(self, location):
-		def findChild(parent, tag, namespace):
-			return parent.find('{%s}%s' % (namespace, tag))
+    def _remember(self, uid, data, location, expires):
+        if uid not in SATIPSERVERDATA and len(SATIPSERVERDATA) >= 128:
+            self._prune()
+            if len(SATIPSERVERDATA) >= 128:
+                return False
+        SATIPSERVERDATA[uid] = data
+        self._meta[uid] = {'location': location, 'expires': expires}
+        print('[SATIPClient] Discovery v3.2 found:', data['ipaddress'], data['device']['modelName'])
+        # Callbacks may unregister themselves while being invoked.
+        for cb in self.change_callback.copy():
+            try:
+                cb()
+            except Exception as err:
+                print('[SATIPClient] Discovery UI callback:', err)
+        return True
 
-		def getAttr(root, parent, tag, namespace):
-			try:
-				pElem = findChild(root, parent, namespace)
-				if pElem is not None:
-					child = findChild(pElem, tag, namespace)
-					if child is not None:
-						return child.text
-			except Exception:
-				pass
+    def manual(self, address, callback):
+        self.start()
+        generation = self._generation
+        job = threads.deferToThread(_manual_description, _ipv4(address))
+        def success(result):
+            if not self._running or generation != self._generation:
+                return
+            uid, data, location = result
+            if self._remember(uid, data, location, time.monotonic() + 1800):
+                print('[SATIPClient] Manual HTTP verification successful:', data['ipaddress'], uid)
+                callback(uid, None)
+            else:
+                callback(None, 'Server cache full')
+        def failure(err):
+            if self._running and generation == self._generation:
+                callback(None, err.getErrorMessage())
+        job.addCallbacks(success, failure)
 
-			return None
+    def is_empty_server_data(self):
+        self._prune()
+        return not SATIPSERVERDATA
 
-		def getAttrN2(root, parent, tag, namespace_1, namespace_2):
-			try:
-				pElem = findChild(root, parent, namespace_1)
-				if pElem is not None:
-					child = findChild(pElem, tag, namespace_2)
-					if child is not None:
-						return child.text
-			except Exception:
-				pass
+    def getServerData(self):
+        return SATIPSERVERDATA
 
-			return None
+    def getServerKeys(self):
+        return SATIPSERVERDATA.keys()
 
-		def dumpData():
-			print("\n######## SATIPSERVERDATA ########")
-			for (k, v) in SATIPSERVERDATA.items():
-# prestr = "[%s]" % k
-				prestr = ""
-				for (k2, v2) in v.items():
-					prestr2 = prestr + "[%s]" % k2
-					if not isinstance(v2, dict):
-						print("%s %s" % (prestr2, v2))
-						continue
-					for (k3, v3) in v2.items():
-						prestr3 = prestr2 + "[%s]" % k3
-						print("%s %s" % (prestr3, v3))
-			print("")
+    def getServerInfo(self, uuid, attr):
+        if attr == 'ipaddress':
+            return SATIPSERVERDATA[uuid][attr]
+        if attr in DEVICE_ATTR + ['X_SATIPCAP']:
+            return SATIPSERVERDATA[uuid]['device'][attr]
+        if attr in ('major', 'minor'):
+            return SATIPSERVERDATA[uuid]['specVersion'][attr]
+        return 'Unknown'
 
-		print("[SATIPClient] Parsing %s" % location)
+    def getServerDescFromIP(self, ip):
+        for uid, data in SATIPSERVERDATA.items():
+            if data.get('ipaddress') == ip:
+                return data['device'].get('modelName')
+        return 'Unknown'
 
-		address = ""
-		port = "80"
-		request = ""
-
-		try:
-			location = location.strip().split("http://")[1]
-			AAA = location.find(':')
-			BBB = location.find('/')
-			if AAA == -1:
-				address = location[AAA + 1: BBB]
-				port = "80"
-				request = location[BBB:]
-			else:
-				address = location[:AAA]
-				port = location[AAA + 1: BBB]
-				request = location[BBB:]
-
-			# print("address2 : ", address)
-			# print("port2: " , port)
-			# print("request : ", request)
-
-			conn = http_client.HTTPConnection(address, int(port))
-			conn.request("GET", request)
-			res = conn.getresponse()
-		except Exception as ErrMsg:
-			print("http request error %s" % ErrMsg)
-			return -1
-
-		if res.status != 200 or res.reason != "OK":
-			print("response error")
-			return -1
-
-		data = res.read()
-		conn.close()
-
-		# parseing xml data
-		root = xml.etree.cElementTree.fromstring(data)
-
-		xmlns_dev = "urn:schemas-upnp-org:device-1-0"
-		xmlns_satip = "urn:ses-com:satip"
-
-		udn = getAttr(root, 'device', 'UDN', xmlns_dev)
-		if udn is None:
-			return -1
-
-		uuid = udn.strip('uuid:')
-		SATIPSERVERDATA[uuid] = {}
-
-		SATIPSERVERDATA[uuid]['ipaddress'] = address
-
-		pTag = 'device'
-		SATIPSERVERDATA[uuid][pTag] = {}
-		for tag in DEVICE_ATTR:
-			SATIPSERVERDATA[uuid][pTag][tag] = getAttr(root, pTag, tag, xmlns_dev)
-
-		tagList = ['X_SATIPCAP']
-		for tag in tagList:
-			SATIPSERVERDATA[uuid][pTag][tag] = getAttrN2(root, pTag, tag, xmlns_dev, xmlns_satip)
-
-		pTag = 'specVersion'
-		SATIPSERVERDATA[uuid][pTag] = {}
-		tagList = ['major', 'minor']
-		for tag in tagList:
-			SATIPSERVERDATA[uuid][pTag][tag] = getAttr(root, pTag, tag, xmlns_dev)
-
-# dumpData()
-
-	def is_empty_server_data(self):
-		return is_empty(SATIPSERVERDATA)
-
-	def getServerData(self):
-		return SATIPSERVERDATA
-
-	def getServerKeys(self):
-		return SATIPSERVERDATA.keys()
-
-	def getServerInfo(self, uuid, attr):
-		if attr in ["ipaddress"]:
-			return SATIPSERVERDATA[uuid][attr]
-
-		elif attr in DEVICE_ATTR + ['X_SATIPCAP']:
-			return SATIPSERVERDATA[uuid]["device"][attr]
-
-		elif attr in ['major', 'minor']:
-			return SATIPSERVERDATA[uuid]["specVersion"][attr]
-		else:
-			return "Unknown"
-
-	def getServerDescFromIP(self, ip):
-		for (uuid, data) in SATIPSERVERDATA.items():
-			if data.get('ipaddress') == ip:
-				return data['device'].get('modelName')
-		return 'Unknown'
-
-	def getUUIDFromIP(self, ip):
-		for (uuid, data) in SATIPSERVERDATA.items():
-			if data.get('ipaddress') == ip:
-				return uuid
-		return None
+    def getUUIDFromIP(self, ip):
+        for uid, data in SATIPSERVERDATA.items():
+            if data.get('ipaddress') == ip:
+                return uid
+        return None
 
 
 satipdiscovery = SATIPDiscovery()
@@ -352,6 +552,8 @@ class SATIPTuner(ConfigListScreen, Screen):
 		self.vtuner_uuid = vtuner_uuid
 		self.vtuner_type = vtuner_type
 		self.current_satipConfig = current_satipConfig
+		self._discovery_closed = False
+		self._manual_busy = False
 
 		current_vtuner = {}
 		try:
@@ -359,6 +561,7 @@ class SATIPTuner(ConfigListScreen, Screen):
 		except Exception:
 			pass
 
+		self._manual_default = _manual_ip_default(current_vtuner.get("ipaddr", ""))
 		self.port_default = current_vtuner.get("port", "554")
 		if not self.port_default:
 			self.port_default = "554"
@@ -382,7 +585,7 @@ class SATIPTuner(ConfigListScreen, Screen):
 			"cancel": self.keyCancel,
 			"red": self.keyCancel,
 			"green": self.keySave,
-			"yellow": self.DiscoveryStart,
+			"yellow": self.discoveryMenu,
 		}, -2)
 
 		self.list = []
@@ -390,8 +593,10 @@ class SATIPTuner(ConfigListScreen, Screen):
 		self.satipconfig = ConfigSubsection()
 		self.server_entry = None
 
+		satipdiscovery._prune()
 		if self.discoveryEnd not in satipdiscovery.updateCallback:
 			satipdiscovery.updateCallback.append(self.discoveryEnd)
+		satipdiscovery.change_callback.append(self.discoveryChanged)
 
 		self.onClose.append(self.OnClose)
 
@@ -402,10 +607,69 @@ class SATIPTuner(ConfigListScreen, Screen):
 			self.createSetup()
 
 	def OnClose(self):
+		self._discovery_closed = True
 		if self.discoveryEnd in satipdiscovery.updateCallback:
 			satipdiscovery.updateCallback.remove(self.discoveryEnd)
+		if self.discoveryChanged in satipdiscovery.change_callback:
+			satipdiscovery.change_callback.remove(self.discoveryChanged)
+		satipdiscovery.DiscoveryStop(False)
+		satipdiscovery._prune()
 
-		satipdiscovery.DiscoveryStop()
+	def discoveryChanged(self):
+		# A late announcement may populate an empty screen, but must not reset edits.
+		if not self._discovery_closed and not self._manual_busy and not satipdiscovery.scanning and not self.hasServerConfig():
+			self.discoveryEnd()
+
+	def discoveryMenu(self):
+		from Screens.ChoiceBox import ChoiceBox
+		self.session.openWithCallback(self.discoveryMenuCB, ChoiceBox,
+			title=_("SAT>IP server discovery"),
+			list=[(_("Automatic discovery"), "auto"),
+			      (_("Enter server IP"), "manual")])
+
+	def discoveryMenuCB(self, choice):
+		if not choice or self._discovery_closed:
+			return
+		if choice[1] == "auto":
+			self.DiscoveryStart()
+		elif choice[1] == "manual":
+			from Screens.VirtualKeyBoard import VirtualKeyBoard
+			self.session.openWithCallback(self.manualAddressCB, VirtualKeyBoard,
+				title=_("SAT>IP server IPv4 address"),
+				text=self._manual_default)
+
+	def manualAddressCB(self, value):
+		if value is None or self._discovery_closed:
+			return
+		try:
+			address = _ipv4(value.strip())
+		except ValueError:
+			self.session.open(MessageBox, _("Invalid IPv4 address"), MessageBox.TYPE_ERROR)
+			return
+		self._manual_default = address
+		self._manual_busy = True
+		self["shortcuts"].setEnabled(False)
+		self["description"].setText(_("Reading server description..."))
+		satipdiscovery.manual(address, self.manualResult)
+
+	def manualResult(self, uuid, error):
+		if self._discovery_closed:
+			return
+		self._manual_busy = False
+		self["shortcuts"].setEnabled(True)
+		if error:
+			print("[SATIPClient] Manual discovery failed:", error)
+			self.selectionChanged() if self.hasServerConfig() else self.discoveryEnd()
+			self.session.open(MessageBox, _("Server not found or not a valid SAT>IP server."), MessageBox.TYPE_ERROR)
+			return
+		if not self.hasServerConfig() or self.satipconfig.server.value != uuid:
+			self.createServerConfig(preferred=uuid)
+			self.createSetup()
+		else:
+			self.selectionChanged()
+		name = satipdiscovery.getServerInfo(uuid, "modelName")
+		ip = satipdiscovery.getServerInfo(uuid, "ipaddress")
+		self.session.open(MessageBox, _("Server verified via HTTP: %s (%s)") % (name, ip), MessageBox.TYPE_INFO, timeout=5)
 
 	def DiscoveryStart(self):
 		self["shortcuts"].setEnabled(False)
@@ -420,9 +684,9 @@ class SATIPTuner(ConfigListScreen, Screen):
 			self.createServerConfig()
 			self.createSetup()
 		else:
-			self["description"].setText(_("SAT>IP server is not detected."))
+			self["description"].setText(_("No server found yet. Background discovery is active.\nSome servers may take several minutes to appear.\nYellow: search again or enter server IP."))
 
-	def createServerConfig(self):
+	def createServerConfig(self, preferred=None):
 		if satipdiscovery.is_empty_server_data():
 			return
 
@@ -435,6 +699,8 @@ class SATIPTuner(ConfigListScreen, Screen):
 			if self.vtuner_uuid == uuid:
 				server_default = uuid
 
+		if preferred in satipdiscovery.getServerKeys():
+			server_default = preferred
 		if server_default is None:
 			server_default = server_choices[0][0]
 
@@ -534,13 +800,14 @@ class SATIPTuner(ConfigListScreen, Screen):
 
 		satipcap = ",".join(satipcap_list)
 
-		description = ""
-		description += _("Description") + " : %s\n" % modelDescription
-		description += _("Manufacturer") + " : %s\n" % manufacturer
-		description += "Model URL : %s\n" % modelURL
-		description += "Presentation URL : %s\n" % presentationURL
-		description += "UUID : %s\n" % uuid
-		description += "SAT>IP Capability : %s" % satipcap
+		friendly = satipdiscovery.getServerInfo(uuid, "friendlyName")
+		address = satipdiscovery.getServerInfo(uuid, "ipaddress")
+		fields = [(_("Description"), modelDescription or friendly),
+		          (_("Manufacturer"), manufacturer),
+		          (_("Server IP"), address),
+		          (_("Model URL"), modelURL), (_("Presentation URL"), presentationURL),
+		          (_("UUID"), uuid), (_("SAT>IP Capability"), satipcap)]
+		description = "\n".join("%s : %s" % (label, value) for label, value in fields if value and str(value).strip())
 
 		self["description"].setText(description)
 
@@ -719,13 +986,9 @@ class SATIPClient(Screen):
 		for vtuner_idx in self.vtunerIndex:
 			vtuner = self.vtunerConfig[int(vtuner_idx)]
 			old_vtuner = self.old_vtunerConfig[int(vtuner_idx)]
-			if vtuner['vtuner_type'] != old_vtuner['vtuner_type']:
+			if (vtuner['vtuner_type'] != old_vtuner['vtuner_type']
+					or (vtuner['vtuner_type'] == "satip_client" and vtuner != old_vtuner)):
 				return True
-
-			elif vtuner['vtuner_type'] == "satip_client":
-				for key in sorted(vtuner):
-					if vtuner[key] != old_vtuner[key]:
-						return True
 		return False
 
 	def KeySave(self):
@@ -929,7 +1192,15 @@ def menu(menuid, **kwargs):
 	return []
 
 
+def discovery_lifecycle(reason, **kwargs):
+	if reason == 0 and kwargs.get('session') is not None:
+		satipdiscovery.start()
+	elif reason == 1:
+		satipdiscovery.stop()
+
+
 def Plugins(**kwargs):
 	pList = []
+	pList.append(PluginDescriptor(where=[PluginDescriptor.WHERE_SESSIONSTART, PluginDescriptor.WHERE_AUTOSTART], needsRestart=False, fnc=discovery_lifecycle))
 	pList.append(PluginDescriptor(name=_("SAT>IP Client"), description=_("SAT>IP Client attached to vtuner."), where=PluginDescriptor.WHERE_MENU, needsRestart=False, fnc=menu))
 	return pList

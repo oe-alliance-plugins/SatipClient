@@ -155,3 +155,48 @@ msgstr ""
 #, python-format
 msgid "VIRTUAL TUNER %s"
 msgstr "VIRTUAL TUNER %s"
+
+# Discovery v3.2: new gettext messages; merge into the existing catalog.
+
+msgid "SAT>IP server discovery"
+msgstr "SAT>IP-Serversuche"
+
+msgid "Automatic discovery"
+msgstr "Automatische Suche"
+
+msgid "Enter server IP"
+msgstr "Server-IP eingeben"
+
+msgid "SAT>IP server IPv4 address"
+msgstr "IPv4-Adresse des SAT>IP-Servers"
+
+msgid "Invalid IPv4 address"
+msgstr "Ungültige IPv4-Adresse"
+
+msgid "Reading server description..."
+msgstr "Gerätebeschreibung wird gelesen ..."
+
+#, python-format
+msgid "Server verified via HTTP: %s (%s)"
+msgstr "Server per HTTP erfolgreich geprüft: %s (%s)"
+
+msgid "No server found yet. Background discovery is active.\nSome servers may take several minutes to appear.\nYellow: search again or enter server IP."
+msgstr "Noch kein Server gefunden. Hintergrundsuche läuft.\nBei manchen Servern kann die Erkennung mehrere Minuten dauern.\nGelb: erneut suchen oder Server-IP eingeben."
+
+msgid "Server IP"
+msgstr "Server-IP"
+
+msgid "Server not found or not a valid SAT>IP server."
+msgstr "Server nicht gefunden oder kein gültiger SAT>IP-Server."
+
+msgid "Model URL"
+msgstr "Modell-URL"
+
+msgid "Presentation URL"
+msgstr "Präsentations-URL"
+
+msgid "SAT>IP Capability"
+msgstr "SAT>IP-Empfangskapazität"
+
+msgid "UUID"
+msgstr "UUID"
