@@ -158,3 +158,48 @@ msgstr ""
 #, python-format
 msgid "VIRTUAL TUNER %s"
 msgstr ""
+
+# Discovery v3.2: new gettext messages; merge into the existing catalog.
+
+msgid "SAT>IP server discovery"
+msgstr ""
+
+msgid "Automatic discovery"
+msgstr ""
+
+msgid "Enter server IP"
+msgstr ""
+
+msgid "SAT>IP server IPv4 address"
+msgstr ""
+
+msgid "Invalid IPv4 address"
+msgstr ""
+
+msgid "Reading server description..."
+msgstr ""
+
+#, python-format
+msgid "Server verified via HTTP: %s (%s)"
+msgstr ""
+
+msgid "No server found yet. Background discovery is active.\nSome servers may take several minutes to appear.\nYellow: search again or enter server IP."
+msgstr ""
+
+msgid "Server IP"
+msgstr ""
+
+msgid "Server not found or not a valid SAT>IP server."
+msgstr ""
+
+msgid "Model URL"
+msgstr ""
+
+msgid "Presentation URL"
+msgstr ""
+
+msgid "SAT>IP Capability"
+msgstr ""
+
+msgid "UUID"
+msgstr ""
