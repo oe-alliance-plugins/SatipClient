@@ -73,7 +73,7 @@ _CAP = '{urn:ses-com:satip}X_SATIPCAP'
 
 
 def _satip_type(value):
-    return bool(re.fullmatch(r'urn:ses-com:device:satipserver:[1-9][0-9]*', value.strip(), re.I))
+    return bool(re.fullmatch(r'urn:ses-com:device:satipserver:[1-9](?a:\d)*', value.strip(), re.I))
 
 
 def _uuid(value):
@@ -160,7 +160,7 @@ def _description(location, source):
         values = []
         for item in cap.upper().split(','):
             item = item.strip()
-            m = re.fullmatch(r'(DVBS2?|DVBC2?|DVBCB|DVBT2?)-([0-9]{1,3})', item)
+            m = re.fullmatch(r'(DVBS2?|DVBC2?|DVBCB|DVBT2?)-((?a:\d){1,3})', item)
             if m and int(m.group(2)) > 0:
                 values.append(item)
         if not values:
@@ -203,7 +203,7 @@ class SATIPDiscovery:
         self.discoveryStopTimer = eTimer()
         self.discoveryStopTimer.callback.append(self.DiscoveryStop)
         self.updateCallback = []
-        self.changeCallback = []
+        self.change_callback = []
         self._running = False
         self._generation = 0
         self._passive = None
@@ -324,14 +324,16 @@ class SATIPDiscovery:
 
     def _prune(self):
         # Do not invalidate an in-progress tuner setup; expire when it closes.
-        if self.changeCallback:
+        if self.change_callback:
             return
         now = time.monotonic()
-        for uid, meta in list(self._meta.items()):
+        # Iterate over a snapshot because expired entries are removed below.
+        for uid, meta in self._meta.copy().items():
             if meta['expires'] <= now:
                 SATIPSERVERDATA.pop(uid, None)
                 self._meta.pop(uid, None)
-                for key in list(self._versions):
+                # Snapshot the keys before removing obsolete versions.
+                for key in self._versions.copy():
                     if key[0] == uid and not any(p[:2] == key for p in self._pending):
                         self._versions.pop(key, None)
 
@@ -383,7 +385,8 @@ class SATIPDiscovery:
                 print('[SATIPClient] SSDP search close:', err)
         self._active = []
         if notify:
-            for cb in list(self.updateCallback):
+            # Callbacks may unregister themselves while being invoked.
+            for cb in self.updateCallback.copy():
                 cb()
 
     def dataReceive(self, raw, address, passive=False):
@@ -463,7 +466,8 @@ class SATIPDiscovery:
         SATIPSERVERDATA[uid] = data
         self._meta[uid] = {'location': location, 'expires': expires}
         print('[SATIPClient] Discovery v3.2 found:', data['ipaddress'], data['device']['modelName'])
-        for cb in list(self.changeCallback):
+        # Callbacks may unregister themselves while being invoked.
+        for cb in self.change_callback.copy():
             try:
                 cb()
             except Exception as err:
@@ -592,7 +596,7 @@ class SATIPTuner(ConfigListScreen, Screen):
 		satipdiscovery._prune()
 		if self.discoveryEnd not in satipdiscovery.updateCallback:
 			satipdiscovery.updateCallback.append(self.discoveryEnd)
-		satipdiscovery.changeCallback.append(self.discoveryChanged)
+		satipdiscovery.change_callback.append(self.discoveryChanged)
 
 		self.onClose.append(self.OnClose)
 
@@ -606,8 +610,8 @@ class SATIPTuner(ConfigListScreen, Screen):
 		self._discovery_closed = True
 		if self.discoveryEnd in satipdiscovery.updateCallback:
 			satipdiscovery.updateCallback.remove(self.discoveryEnd)
-		if self.discoveryChanged in satipdiscovery.changeCallback:
-			satipdiscovery.changeCallback.remove(self.discoveryChanged)
+		if self.discoveryChanged in satipdiscovery.change_callback:
+			satipdiscovery.change_callback.remove(self.discoveryChanged)
 		satipdiscovery.DiscoveryStop(False)
 		satipdiscovery._prune()
 
@@ -985,9 +989,8 @@ class SATIPClient(Screen):
 			if vtuner['vtuner_type'] != old_vtuner['vtuner_type']:
 				return True
 
-			elif vtuner['vtuner_type'] == "satip_client":
-				if vtuner != old_vtuner:
-					return True
+			elif vtuner['vtuner_type'] == "satip_client" and vtuner != old_vtuner:
+				return True
 		return False
 
 	def KeySave(self):
