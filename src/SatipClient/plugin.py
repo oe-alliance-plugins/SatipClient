@@ -16,7 +16,7 @@ from Screens.Standby import TryQuitMainloop
 from twisted.internet import reactor
 from twisted.internet.protocol import DatagramProtocol
 from Plugins.Plugin import PluginDescriptor
-Update plugin.py
+
 from . import _
 
 
@@ -987,8 +987,8 @@ class SATIPClient(Screen):
 			vtuner = self.vtunerConfig[int(vtuner_idx)]
 			old_vtuner = self.old_vtunerConfig[int(vtuner_idx)]
 			if (vtuner['vtuner_type'] != old_vtuner['vtuner_type']
-        			or (vtuner['vtuner_type'] == "satip_client" and vtuner != old_vtuner)):
-    			return True
+					or (vtuner['vtuner_type'] == "satip_client" and vtuner != old_vtuner)):
+				return True
 		return False
 
 	def KeySave(self):
