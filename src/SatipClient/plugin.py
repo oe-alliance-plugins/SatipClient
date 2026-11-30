@@ -986,11 +986,9 @@ class SATIPClient(Screen):
 		for vtuner_idx in self.vtunerIndex:
 			vtuner = self.vtunerConfig[int(vtuner_idx)]
 			old_vtuner = self.old_vtunerConfig[int(vtuner_idx)]
-			if vtuner['vtuner_type'] != old_vtuner['vtuner_type']:
-				return True
-
-			elif vtuner['vtuner_type'] == "satip_client" and vtuner != old_vtuner:
-				return True
+			if (vtuner['vtuner_type'] != old_vtuner['vtuner_type']
+        			or (vtuner['vtuner_type'] == "satip_client" and vtuner != old_vtuner)):
+    		return True
 		return False
 
 	def KeySave(self):
