@@ -46,7 +46,7 @@ for arg in argv[1:]:
 	attributes.sort(key=lambda x: x[0])
 	for (key, value) in attributes:
 		print(f"\n#: {arg}")
-		key.replace("\\n", "\"\n\"")
+		key = key.replace('"', '\\"')
 		if value:
 			for line in value.split("\n"):
 				print(f"#. {line}")
